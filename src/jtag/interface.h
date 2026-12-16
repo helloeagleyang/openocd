@@ -199,6 +199,10 @@ enum riscv_direct_memory_method {
 #define ADAPTER_CAP_RISCV_MEMORY_PROGBUF  BIT(1)
 #define ADAPTER_CAP_RISCV_MEMORY_ABSTRACT BIT(2)
 #define ADAPTER_CAP_RISCV_DMI_READ_BATCH  BIT(3)
+#define ADAPTER_CAP_RISCV_DR41_BATCH      BIT(4)
+/* Separate DATA-triggered abstract commands with an idle/status check. */
+#define ADAPTER_CAP_RISCV_PROGBUF_CHECK_EACH BIT(5)
+#define ADAPTER_CAP_RISCV_DR41_LONG_BATCH BIT(6)
 
 struct adapter_capability_ops {
 	int (*query)(uint32_t *supported, uint32_t *enabled);
@@ -440,6 +444,7 @@ extern struct adapter_driver dmem_dap_adapter_driver;
 extern struct adapter_driver dummy_adapter_driver;
 extern struct adapter_driver ep93xx_adapter_driver;
 extern struct adapter_driver hpm_prober_adapter_driver;
+extern struct adapter_driver hpm_prober_arm_adapter_driver;
 extern struct adapter_driver esp_usb_adapter_driver;
 extern struct adapter_driver eud_adapter_driver;
 extern struct adapter_driver ft232r_adapter_driver;

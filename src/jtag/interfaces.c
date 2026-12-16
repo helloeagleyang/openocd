@@ -79,6 +79,7 @@ struct adapter_driver *adapter_drivers[] = {
 #endif
 #if BUILD_HPM_PROBER == 1
 		&hpm_prober_adapter_driver,
+		&hpm_prober_arm_adapter_driver,
 #endif
 #if BUILD_ESP_USB_JTAG == 1
 		&esp_usb_adapter_driver,

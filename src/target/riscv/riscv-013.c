@@ -40,6 +40,7 @@ static int riscv013_on_step_or_resume(struct target *target, bool step);
 static int riscv013_step_or_resume_current_hart(struct target *target,
 		bool step);
 static int riscv013_clear_abstract_error(struct target *target);
+static int progbuf_clear_autoexec(struct target *target);
 
 /* Implementations of the functions in struct riscv_info. */
 static int dm013_select_hart(struct target *target, int hart_index);
@@ -2639,14 +2640,17 @@ static int sb_write_address(struct target *target, target_addr_t address,
 	return res;
 }
 
-static int batch_run(struct target *target, struct riscv_batch *batch)
+static int batch_run_with_delays(struct target *target, struct riscv_batch *batch,
+		const struct riscv_scan_delays *minimum_delays)
 {
 	RISCV_INFO(r);
 	RISCV013_INFO(info);
 	select_dmi(target->tap);
 	riscv_batch_add_nop(batch);
-	const int result = riscv_batch_run_from(batch, 0, &info->learned_delays,
-			/*resets_delays*/  r->reset_delays_wait >= 0,
+	const struct riscv_scan_delays *delays =
+			minimum_delays ? minimum_delays : &info->learned_delays;
+	const int result = riscv_batch_run_from(batch, 0, delays,
+			/*resets_delays*/ !minimum_delays && r->reset_delays_wait >= 0,
 			r->reset_delays_wait);
 	if (result != ERROR_OK)
 		return result;
@@ -2658,6 +2662,11 @@ static int batch_run(struct target *target, struct riscv_batch *batch)
 	if (riscv_batch_was_batch_busy(batch))
 		return increase_dmi_busy_delay(target);
 	return ERROR_OK;
+}
+
+static int batch_run(struct target *target, struct riscv_batch *batch)
+{
+	return batch_run_with_delays(target, batch, NULL);
 }
 
 /* It is expected that during creation of the batch
@@ -3654,6 +3663,7 @@ static int read_memory_bus_v1(struct target *target, const struct riscv_mem_acce
 
 	/* JTAG adapters can queue DMI scans. A direct DMI callback completes
 	 * each operation immediately, so it does not benefit from batching. */
+	unsigned int dr41_batch_scans = 42;
 	bool batch_reads = !adapter_driver->riscv_debug_ops ||
 			!adapter_driver->riscv_debug_ops->dmi;
 	if (adapter_driver->capabilities && adapter_driver->capabilities->query) {
@@ -3662,17 +3672,20 @@ static int read_memory_bus_v1(struct target *target, const struct riscv_mem_acce
 			batch_reads = false;
 		} else if (supported & ADAPTER_CAP_RISCV_DMI_READ_BATCH) {
 			batch_reads = batch_reads && (enabled & ADAPTER_CAP_RISCV_DMI_READ_BATCH) != 0;
+			if (enabled & ADAPTER_CAP_RISCV_DR41_LONG_BATCH)
+				dr41_batch_scans = 512;
+			else if (enabled & ADAPTER_CAP_RISCV_DR41_BATCH)
+				dr41_batch_scans = 256;
 		}
 	}
 	unsigned int batch_limit = 1;
-	if (batch_reads && increment == size) {
+	if (batch_reads && increment == size && count > 1) {
 		batch_limit = 32;
 		if (size == 4 && bscan_tunnel_ir_width == 0 &&
 				riscv_get_dmi_address_bits(target) == 7 &&
 				strcmp(adapter_driver->name, "hpm_probex") == 0) {
-			/* A Probe X sequence packet fits 42 six-record DR41 scans,
-			 * including the final NOP that retrieves the last read. */
-			batch_limit = 41;
+			/* Reserve a scan for the NOP that retrieves the last read. */
+			batch_limit = dr41_batch_scans - 1;
 		}
 	}
 	while (next_address < end_address) {
@@ -4448,13 +4461,56 @@ static int read_memory_progbuf_inner_on_dmi_busy(struct target *target,
 			args.increment, next_start_index);
 }
 
+/* The wire batch pairs autoexec triggers with ABSTRACTCS snapshots.
+ * A DMI ACK only confirms the register access. Check the abstract status
+ * for every command, and never replay this batch on an uncertain result. */
+static int progbuf_run_checked_batch(struct target *target,
+		struct riscv_batch *batch, unsigned int reads_per_element)
+{
+	RISCV013_INFO(info);
+	dm013_info_t *dm = get_dm(target);
+	if (!dm)
+		return ERROR_FAIL;
+
+	const unsigned int khz = adapter_get_speed_khz();
+	struct riscv_scan_delays delays = info->learned_delays;
+	/* Budget 8 us for autoexec and 1 us for the status request. */
+	const unsigned int ac_min = DIV_ROUND_UP((uint64_t)khz * 8, 1000);
+	delays.base_delay = MAX(delays.base_delay, DIV_ROUND_UP(khz, 1000));
+	if (ac_min > delays.base_delay)
+		delays.ac_delay = MAX(delays.ac_delay, ac_min - delays.base_delay);
+
+	dm->abstract_cmd_maybe_busy = true;
+	if (batch_run_with_delays(target, batch, &delays) != ERROR_OK)
+		return ERROR_FAIL;
+	for (size_t i = 1; i < batch->used_scans; ++i) {
+		const uint8_t *input = batch->fields[i].in_value;
+		if (!input || buf_get_u32(input, DTM_DMI_OP_OFFSET,
+					DTM_DMI_OP_LENGTH) != DMI_STATUS_SUCCESS) {
+			LOG_TARGET_ERROR(target, "Program Buffer DMI scan %zu did not complete", i);
+			return ERROR_FAIL;
+		}
+	}
+	const unsigned int stride = reads_per_element + 1;
+	for (size_t key = reads_per_element; key < batch->read_keys_used; key += stride) {
+		const uint32_t status = riscv_batch_get_dmi_read_data(batch, key);
+		if (status & (DM_ABSTRACTCS_BUSY | DM_ABSTRACTCS_CMDERR)) {
+			LOG_TARGET_ERROR(target, "Program Buffer item %zu incomplete: abstractcs=0x%" PRIx32,
+					key / stride, status);
+			return ERROR_FAIL;
+		}
+	}
+	dm->abstract_cmd_maybe_busy = false;
+	return ERROR_OK;
+}
+
 /**
  * This function extracts the data from the batch.
  */
 static int read_memory_progbuf_inner_extract_batch_data(struct target *target,
 		const struct riscv_batch *batch,
 		uint32_t start_index, uint32_t elements_to_read, uint32_t *elements_read,
-		const struct riscv_mem_access_args args)
+		const struct riscv_mem_access_args args, bool checked)
 {
 	assert(riscv_mem_access_is_read(args));
 
@@ -4464,7 +4520,8 @@ static int read_memory_progbuf_inner_extract_batch_data(struct target *target,
 	assert(elements_to_read <= UINT32_MAX / reads_per_element);
 	const uint32_t nreads = elements_to_read * reads_per_element;
 	for (uint32_t curr_idx = start_index, read = 0; read < nreads; ++read) {
-		switch (riscv_batch_get_dmi_read_op(batch, read)) {
+		const uint32_t key = read + (checked ? read / reads_per_element : 0);
+		switch (riscv_batch_get_dmi_read_op(batch, key)) {
 		case DMI_STATUS_BUSY:
 			*elements_read = curr_idx - start_index;
 			return read_memory_progbuf_inner_on_dmi_busy(target, start_index, curr_idx
@@ -4479,7 +4536,7 @@ static int read_memory_progbuf_inner_extract_batch_data(struct target *target,
 		default:
 			assert(0);
 		}
-		const uint32_t value = riscv_batch_get_dmi_read_data(batch, read);
+		const uint32_t value = riscv_batch_get_dmi_read_data(batch, key);
 		uint8_t * const curr_buff = args.read_buffer +
 			curr_idx * args.size;
 		const target_addr_t curr_addr = args.address +
@@ -4552,21 +4609,22 @@ static int read_memory_progbuf_inner_run_and_process_batch(struct target *target
 	}
 
 	if (read_memory_progbuf_inner_extract_batch_data(target, batch, start_index,
-				elements_to_extract_from_batch, elements_read, args) != ERROR_OK)
+				elements_to_extract_from_batch, elements_read, args, false) != ERROR_OK)
 		return ERROR_FAIL;
 
 	return ERROR_OK;
 }
 
 static uint32_t read_memory_progbuf_inner_fill_batch(struct riscv_batch *batch,
-		uint32_t count, uint32_t size)
+		uint32_t count, uint32_t size, bool checked)
 {
 	assert(size <= 8);
 	const uint32_t two_regs_used[] = {DM_DATA1, DM_DATA0};
 	const uint32_t one_reg_used[] = {DM_DATA0};
 	const uint32_t reads_per_element = size > 4 ? 2 : 1;
 	const uint32_t * const used_regs = size > 4 ? two_regs_used : one_reg_used;
-	const uint32_t batch_capacity = riscv_batch_available_scans(batch) / reads_per_element;
+	const uint32_t batch_capacity = riscv_batch_available_scans(batch) /
+			(reads_per_element + checked);
 	const uint32_t end = MIN(batch_capacity, count);
 
 	for (uint32_t j = 0; j < end; ++j) {
@@ -4576,26 +4634,56 @@ static uint32_t read_memory_progbuf_inner_fill_batch(struct riscv_batch *batch,
 		 */
 		for (uint32_t i = 0; i < reads_per_element; ++i)
 			riscv_batch_add_dm_read(batch, used_regs[i],
-					RISCV_DELAY_ABSTRACT_COMMAND);
+					i + 1 == reads_per_element || !checked ?
+						RISCV_DELAY_ABSTRACT_COMMAND : RISCV_DELAY_BASE);
+		if (checked)
+			riscv_batch_add_dm_read(batch, DM_ABSTRACTCS, RISCV_DELAY_BASE);
 	}
 	return end;
 }
 
+/* Verify progress only after disabling autoexec and before restoring GPRs. */
+static int progbuf_verify_cursor(struct target *target, enum gdb_regno reg,
+		riscv_reg_t expected)
+{
+	if (riscv_xlen(target) == 32)
+		expected = (uint32_t)expected;
+	riscv_reg_t cursor;
+	if (register_read_direct(target, &cursor, reg) != ERROR_OK)
+		return ERROR_FAIL;
+	if (cursor != expected) {
+		LOG_TARGET_ERROR(target, "Program Buffer cursor 0x%" TARGET_PRIxADDR
+				", expected 0x%" TARGET_PRIxADDR, cursor, expected);
+		return ERROR_FAIL;
+	}
+	return ERROR_OK;
+}
+
 static int read_memory_progbuf_inner_try_to_read(struct target *target,
 		const struct riscv_mem_access_args args, uint32_t *elements_read,
-		uint32_t index, uint32_t loop_count)
+		uint32_t index, uint32_t loop_count, bool check_each)
 {
 	assert(riscv_mem_access_is_read(args));
 
-	struct riscv_batch *batch = riscv_batch_alloc(target, RISCV_BATCH_ALLOC_SIZE);
+	const bool checked = check_each && adapter_get_speed_khz() != 0;
+	const size_t scans = check_each && !checked ? (args.size > 4 ? 2 : 1) : RISCV_BATCH_ALLOC_SIZE;
+	struct riscv_batch *batch = riscv_batch_alloc(target, scans);
 	if (!batch)
 		return ERROR_FAIL;
 
 	const uint32_t elements_to_read = read_memory_progbuf_inner_fill_batch(batch,
-			loop_count - index, args.size);
+			loop_count - index, args.size, checked);
 
-	int result = read_memory_progbuf_inner_run_and_process_batch(target, batch,
-			args, index, elements_to_read, elements_read);
+	int result;
+	if (checked) {
+		result = progbuf_run_checked_batch(target, batch, args.size > 4 ? 2 : 1);
+		if (result == ERROR_OK)
+			result = read_memory_progbuf_inner_extract_batch_data(target, batch,
+					index, elements_to_read, elements_read, args, true);
+	} else {
+		result = read_memory_progbuf_inner_run_and_process_batch(target, batch,
+				args, index, elements_to_read, elements_read);
+	}
 	riscv_batch_free(batch);
 	return result;
 }
@@ -4624,7 +4712,7 @@ static int read_memory_progbuf_inner_ensure_forward_progress(struct target *targ
 	};
 	uint32_t elements_read;
 	if (read_memory_progbuf_inner_try_to_read(target, curr_access, &elements_read,
-			/*index*/ 0, /*loop_count*/ 1) != ERROR_OK)
+			/*index*/ 0, /*loop_count*/ 1, false) != ERROR_OK)
 		return ERROR_FAIL;
 
 	if (elements_read != 1) {
@@ -4720,7 +4808,8 @@ static int read_memory_progbuf_inner_fill_progbuf(struct target *target,
  * is encountered in the process.
  */
 static struct mem_access_result
-read_memory_progbuf_inner(struct target *target, const struct riscv_mem_access_args args)
+read_memory_progbuf_inner(struct target *target,
+		const struct riscv_mem_access_args args, bool check_each)
 {
 	assert(riscv_mem_access_is_read(args));
 	assert(args.count > 1 && "If count == 1, read_memory_progbuf_inner_one must be called");
@@ -4730,8 +4819,11 @@ read_memory_progbuf_inner(struct target *target, const struct riscv_mem_access_a
 		return mem_access_result(MEM_ACCESS_SKIPPED_PROGBUF_FILL_FAILED);
 
 	if (read_memory_progbuf_inner_startup(target, args.address,
-			args.increment, /*index*/ 0) != ERROR_OK)
+			args.increment, /*index*/ 0) != ERROR_OK) {
+		if (progbuf_clear_autoexec(target) != ERROR_OK)
+			return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_TEARDOWN_FAILED);
 		return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_STARTUP_FAILED);
+	}
 	/* The program in program buffer is executed twice during
 	 * read_memory_progbuf_inner_startup().
 	 * Here:
@@ -4747,14 +4839,17 @@ read_memory_progbuf_inner(struct target *target, const struct riscv_mem_access_a
 	for (uint32_t index = 0; index < loop_count;) {
 		uint32_t elements_read;
 		if (read_memory_progbuf_inner_try_to_read(target, args, &elements_read,
-					index, loop_count) != ERROR_OK) {
-			dm_write(target, DM_ABSTRACTAUTO, 0);
+					index, loop_count, check_each) != ERROR_OK) {
+			if (progbuf_clear_autoexec(target) != ERROR_OK ||
+					(check_each && riscv013_clear_abstract_error(target) != ERROR_OK))
+				return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_TEARDOWN_FAILED);
 			return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_INNER_FAILED);
 		}
 		if (elements_read == 0) {
 			if (read_memory_progbuf_inner_ensure_forward_progress(target, args,
 						index) != ERROR_OK) {
-				dm_write(target, DM_ABSTRACTAUTO, 0);
+				if (progbuf_clear_autoexec(target) != ERROR_OK)
+					return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_TEARDOWN_FAILED);
 				return mem_access_result(MEM_ACCESS_FAILED_NO_FORWARD_PROGRESS);
 			}
 			elements_read = 1;
@@ -4762,15 +4857,22 @@ read_memory_progbuf_inner(struct target *target, const struct riscv_mem_access_a
 		index += elements_read;
 		assert(index <= loop_count);
 	}
-	if (dm_write(target, DM_ABSTRACTAUTO, 0) != ERROR_OK)
-		return mem_access_result(MEM_ACCESS_FAILED_DM_ACCESS_FAILED);
+	if (progbuf_clear_autoexec(target) != ERROR_OK)
+		return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_TEARDOWN_FAILED);
 
-	/* Read the penultimate word. */
+	/* Drain DATA0 before the GPR accesses reuse it. */
 	if (read_word_from_dm_data_regs(target,
 			args, args.count - 2) != ERROR_OK)
 		return mem_access_result(MEM_ACCESS_FAILED_DM_ACCESS_FAILED);
-	/* Read the last word. */
-	return read_word_from_s1(target, args, args.count - 1);
+	struct mem_access_result result = read_word_from_s1(target, args, args.count - 1);
+	if (!is_mem_access_ok(result) || !check_each)
+		return result;
+	enum gdb_regno cursor = args.increment ? GDB_REGNO_S0 : GDB_REGNO_A0;
+	riscv_reg_t expected = args.increment ? args.address +
+		(uint64_t)args.count * args.increment : args.count;
+	if (progbuf_verify_cursor(target, cursor, expected) != ERROR_OK)
+		return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_INNER_FAILED);
+	return result;
 }
 
 /**
@@ -4876,7 +4978,8 @@ static int progbuf_compressed_memory_program(struct riscv_program *program,
 }
 
 static int progbuf_select_memory_words(struct target *target,
-		const struct riscv_mem_access_args args, unsigned int *words, bool *compressed)
+		const struct riscv_mem_access_args args, bool check_each,
+		unsigned int *words, bool *compressed)
 {
 	RISCV_INFO(r);
 	RISCV013_INFO(info);
@@ -4886,7 +4989,8 @@ static int progbuf_select_memory_words(struct target *target,
 	 * or writes. Other access shapes keep the existing implementation. */
 	const bool enabled = riscv_mem_access_is_read(args) ?
 			r->progbuf_read_multiword : r->progbuf_write_multiword;
-	if (!enabled || args.size != 4 || args.increment != 4 || args.count < 128 ||
+	if ((!enabled && !check_each) || (check_each && adapter_get_speed_khz() == 0) ||
+			args.size != 4 || args.increment != 4 || args.count < 128 ||
 			riscv_xlen(target) != 32 || info->dataaccess != DM_HARTINFO_DATAACCESS_MEMORY ||
 			args.address > UINT32_MAX ||
 			args.address + (uint64_t)args.count * 4 > UINT32_MAX)
@@ -4949,7 +5053,7 @@ static int read_memory_progbuf_multiword_start(struct target *target,
  * Repeated RAM reads are safe; this is why the option must not be used for MMIO. */
 static struct mem_access_result
 read_memory_progbuf_multiword(struct target *target, const struct riscv_mem_access_args args,
-		unsigned int words, bool compressed)
+		unsigned int words, bool compressed, bool checked)
 {
 	RISCV013_INFO(info);
 	const uint32_t groups = args.count / words;
@@ -4993,12 +5097,14 @@ read_memory_progbuf_multiword(struct target *target, const struct riscv_mem_acce
 		if (!batch)
 			goto cleanup;
 		const uint32_t n = MIN(groups - first - 1,
-				riscv_batch_available_scans(batch) / words);
+				riscv_batch_available_scans(batch) / (words + checked));
 		for (uint32_t i = 0; i < n; ++i) {
 			for (unsigned int reg = 0; reg < words; ++reg) {
 				riscv_batch_add_dm_read(batch, DM_DATA0 + reg,
 						reg == words - 1 ? RISCV_DELAY_ABSTRACT_COMMAND : RISCV_DELAY_BASE);
 			}
+			if (checked)
+				riscv_batch_add_dm_read(batch, DM_ABSTRACTCS, RISCV_DELAY_BASE);
 		}
 		dm013_info_t *dm = get_dm(target);
 		if (!dm) {
@@ -5006,9 +5112,11 @@ read_memory_progbuf_multiword(struct target *target, const struct riscv_mem_acce
 			goto cleanup;
 		}
 		dm->abstract_cmd_maybe_busy = true;
-		uint32_t abstractcs;
-		if (batch_run_timeout(target, batch) != ERROR_OK ||
-				wait_for_idle(target, &abstractcs) != ERROR_OK) {
+		const int batch_result = checked ? progbuf_run_checked_batch(target, batch, words) :
+				batch_run_timeout(target, batch);
+		uint32_t abstractcs = 0;
+		if (batch_result != ERROR_OK ||
+				(!checked && wait_for_idle(target, &abstractcs) != ERROR_OK)) {
 			riscv_batch_free(batch);
 			goto cleanup;
 		}
@@ -5034,14 +5142,15 @@ read_memory_progbuf_multiword(struct target *target, const struct riscv_mem_acce
 			goto cleanup;
 		}
 		for (uint32_t i = 0; i < n * words; ++i) {
-			if (riscv_batch_get_dmi_read_op(batch, i) != DMI_STATUS_SUCCESS) {
+			const unsigned int key = i + (checked ? i / words : 0);
+			if (riscv_batch_get_dmi_read_op(batch, key) != DMI_STATUS_SUCCESS) {
 				riscv_batch_free(batch);
 				goto cleanup;
 			}
 			buf_set_u32(args.read_buffer + (first * words + i) * 4, 0, 32,
-					riscv_batch_get_dmi_read_data(batch, i));
+					riscv_batch_get_dmi_read_data(batch, key));
 			log_memory_access64(args.address + (first * words + i) * 4,
-					riscv_batch_get_dmi_read_data(batch, i), 4, true);
+					riscv_batch_get_dmi_read_data(batch, key), 4, true);
 		}
 		riscv_batch_free(batch);
 		first += n;
@@ -5050,7 +5159,7 @@ read_memory_progbuf_multiword(struct target *target, const struct riscv_mem_acce
 
 	/* Drain the final group without starting an unwanted RAM read. Do this
 	 * before GPR accesses or tail handling, which may overwrite DATA0. */
-	if (dm_write(target, DM_ABSTRACTAUTO, 0) != ERROR_OK)
+	if ((checked ? progbuf_clear_autoexec(target) : dm_write(target, DM_ABSTRACTAUTO, 0)) != ERROR_OK)
 		goto cleanup;
 	for (uint32_t i = 0; i < words; ++i) {
 		uint32_t value;
@@ -5060,6 +5169,9 @@ read_memory_progbuf_multiword(struct target *target, const struct riscv_mem_acce
 		log_memory_access64(args.address + ((groups - 1) * words + i) * 4,
 				value, 4, true);
 	}
+	if (checked && progbuf_verify_cursor(target, GDB_REGNO_S0,
+			args.address + (target_addr_t)groups * words * 4) != ERROR_OK)
+		goto cleanup;
 	/* A partial group uses the original one-element helper after draining. */
 	for (uint32_t i = groups * words; i < args.count; ++i) {
 		const struct riscv_mem_access_args one = {
@@ -5101,17 +5213,19 @@ read_memory_progbuf(struct target *target, const struct riscv_mem_access_args ar
 
 	if (execute_autofence(target) != ERROR_OK)
 		return mem_access_result(MEM_ACCESS_SKIPPED_FENCE_EXEC_FAILED);
+	const int check_each = riscv013_adapter_has_capability(ADAPTER_CAP_RISCV_PROGBUF_CHECK_EACH);
 	unsigned int words;
 	bool compressed;
-	if (progbuf_select_memory_words(target, args, &words, &compressed) != ERROR_OK)
+	if (check_each < 0 ||
+			progbuf_select_memory_words(target, args, check_each, &words, &compressed) != ERROR_OK)
 		return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_MULTIWORD_TEARDOWN_FAILED);
 	if (words > 1)
-		return read_memory_progbuf_multiword(target, args, words, compressed);
+		return read_memory_progbuf_multiword(target, args, words, compressed, check_each);
 
 	LOG_TARGET_DEBUG(target, "Using original single-word Program Buffer read");
 	return (args.count == 1) ?
 			read_memory_progbuf_inner_one(target, args) :
-			read_memory_progbuf_inner(target, args);
+			read_memory_progbuf_inner(target, args, check_each);
 }
 
 static struct mem_access_result
@@ -5150,7 +5264,8 @@ access_memory_progbuf(struct target *target, const struct riscv_mem_access_args 
 	/* Privilege restoration can access GPRs through abstract data registers.
 	 * If autoexec could not be disabled, such accesses may execute the RAM
 	 * program again. Return the teardown failure without issuing them. */
-	if (result.value == MEM_ACCESS_FAILED_PROGBUF_MULTIWORD_TEARDOWN_FAILED)
+	if (result.value == MEM_ACCESS_FAILED_PROGBUF_TEARDOWN_FAILED ||
+			result.value == MEM_ACCESS_FAILED_PROGBUF_MULTIWORD_TEARDOWN_FAILED)
 		return result;
 
 	if (restore_privilege_progbuf(target, mstatus, mstatus_old,
@@ -5743,7 +5858,7 @@ static int write_memory_progbuf_startup(struct target *target, target_addr_t *ad
  */
 static int write_memory_progbuf_teardown(struct target *target)
 {
-	return dm_write(target, DM_ABSTRACTAUTO, 0);
+	return progbuf_clear_autoexec(target);
 }
 
 /**
@@ -5768,7 +5883,13 @@ static int write_memory_progbuf_handle_busy(struct target *target,
 	target_addr_t address_on_target;
 	if (register_read_direct(target, &address_on_target, GDB_REGNO_S0) != ERROR_OK)
 		return ERROR_FAIL;
-	const uint8_t * const curr_buff = buffer + (address_on_target - *address_p);
+	const target_addr_t written = address_on_target - *address_p;
+	if (written > end_address - *address_p || written % size != 0) {
+		LOG_TARGET_ERROR(target, "Invalid Program Buffer write cursor 0x%" TARGET_PRIxADDR,
+				address_on_target);
+		return ERROR_FAIL;
+	}
+	const uint8_t * const curr_buff = buffer + written;
 	*address_p = address_on_target;
 	if (*address_p == end_address) {
 		LOG_TARGET_DEBUG(target, "Got busy while reading after reading the last element");
@@ -5785,11 +5906,12 @@ static int write_memory_progbuf_handle_busy(struct target *target,
  */
 static target_addr_t write_memory_progbuf_fill_batch(struct riscv_batch *batch,
 		target_addr_t start_address, target_addr_t end_address, uint32_t size,
-		const uint8_t *buffer)
+		const uint8_t *buffer, bool checked)
 {
 	assert(size <= 8);
 	const unsigned int writes_per_element = size > 4 ? 2 : 1;
-	const size_t batch_capacity = riscv_batch_available_scans(batch) / writes_per_element;
+	const size_t batch_capacity = riscv_batch_available_scans(batch) /
+			(writes_per_element + checked);
 	/* This is safe even for the edge case when writing at the very top of
 	 * the 64-bit address space (in which case end_address overflows to 0).
 	 */
@@ -5803,9 +5925,11 @@ static target_addr_t write_memory_progbuf_fill_batch(struct riscv_batch *batch,
 		log_memory_access64(address, value, size, /*is_read*/ false);
 		if (writes_per_element == 2)
 			riscv_batch_add_dm_write(batch, DM_DATA1,
-					(uint32_t)(value >> 32), false,	RISCV_DELAY_BASE);
-		riscv_batch_add_dm_write(batch, DM_DATA0, (uint32_t)value, false,
+					(uint32_t)(value >> 32), checked, RISCV_DELAY_BASE);
+		riscv_batch_add_dm_write(batch, DM_DATA0, (uint32_t)value, checked,
 				RISCV_DELAY_ABSTRACT_COMMAND);
+		if (checked)
+			riscv_batch_add_dm_read(batch, DM_ABSTRACTCS, RISCV_DELAY_BASE);
 	}
 	return batch_end_address;
 }
@@ -5863,17 +5987,26 @@ static int write_memory_progbuf_run_batch(struct target *target, struct riscv_ba
 
 static int write_memory_progbuf_try_to_write(struct target *target,
 		target_addr_t *address_p, target_addr_t end_address, uint32_t size,
-		const uint8_t *buffer)
+		const uint8_t *buffer, bool check_each)
 {
-	struct riscv_batch * const batch = riscv_batch_alloc(target, RISCV_BATCH_ALLOC_SIZE);
+	const bool checked = check_each && adapter_get_speed_khz() != 0;
+	const size_t scans = check_each && !checked ? (size > 4 ? 2 : 1) : RISCV_BATCH_ALLOC_SIZE;
+	struct riscv_batch * const batch = riscv_batch_alloc(target, scans);
 	if (!batch)
 		return ERROR_FAIL;
 
 	const target_addr_t batch_end_addr = write_memory_progbuf_fill_batch(batch,
-			*address_p, end_address, size, buffer);
+			*address_p, end_address, size, buffer, checked);
 
-	int result = write_memory_progbuf_run_batch(target, batch, address_p,
-			batch_end_addr, size, buffer);
+	int result;
+	if (checked) {
+		result = progbuf_run_checked_batch(target, batch, 0);
+		if (result == ERROR_OK)
+			*address_p = batch_end_addr;
+	} else {
+		result = write_memory_progbuf_run_batch(target, batch, address_p,
+				batch_end_addr, size, buffer);
+	}
 	riscv_batch_free(batch);
 	return result;
 }
@@ -5902,7 +6035,7 @@ static int write_memory_progbuf_fill_progbuf(struct target *target, uint32_t siz
 
 static struct mem_access_result
 write_memory_progbuf_inner(struct target *target,
-		const struct riscv_mem_access_args args)
+		const struct riscv_mem_access_args args, bool check_each)
 {
 	assert(riscv_mem_access_is_write(args));
 
@@ -5911,8 +6044,11 @@ write_memory_progbuf_inner(struct target *target,
 
 	target_addr_t addr_on_target = args.address;
 	if (write_memory_progbuf_startup(target, &addr_on_target,
-			args.write_buffer, args.size) != ERROR_OK)
+			args.write_buffer, args.size) != ERROR_OK) {
+		if (write_memory_progbuf_teardown(target) != ERROR_OK)
+			return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_TEARDOWN_FAILED);
 		return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_STARTUP_FAILED);
+	}
 
 	const target_addr_t end_addr = args.address + (target_addr_t)args.size * args.count;
 
@@ -5920,8 +6056,10 @@ write_memory_progbuf_inner(struct target *target,
 			addr_on_target = next_addr_on_target) {
 		const uint8_t * const curr_buff = args.write_buffer + (addr_on_target - args.address);
 		if (write_memory_progbuf_try_to_write(target, &next_addr_on_target,
-					end_addr, args.size, curr_buff) != ERROR_OK) {
-			write_memory_progbuf_teardown(target);
+					end_addr, args.size, curr_buff, check_each) != ERROR_OK) {
+			if (write_memory_progbuf_teardown(target) != ERROR_OK ||
+					(check_each && riscv013_clear_abstract_error(target) != ERROR_OK))
+				return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_TEARDOWN_FAILED);
 			return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_INNER_FAILED);
 		}
 		/* write_memory_progbuf_try_to_write() ensures that at least one item
@@ -5931,9 +6069,11 @@ write_memory_progbuf_inner(struct target *target,
 		assert(next_addr_on_target - args.address <= (target_addr_t)args.size * args.count);
 	}
 
-	return write_memory_progbuf_teardown(target) == ERROR_OK ?
-			mem_access_result(MEM_ACCESS_OK) :
-			mem_access_result(MEM_ACCESS_FAILED_PROGBUF_TEARDOWN_FAILED);
+	if (write_memory_progbuf_teardown(target) != ERROR_OK)
+		return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_TEARDOWN_FAILED);
+	if (check_each && progbuf_verify_cursor(target, GDB_REGNO_S0, end_addr) != ERROR_OK)
+		return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_INNER_FAILED);
+	return mem_access_result(MEM_ACCESS_OK);
 }
 
 static int progbuf_multiword_write_gpr_available(struct target *target, bool *available)
@@ -5998,7 +6138,7 @@ static int write_memory_progbuf_multiword_start(struct target *target,
  * the progress marker when a sticky abstract busy error stops later triggers. */
 static struct mem_access_result
 write_memory_progbuf_multiword(struct target *target, const struct riscv_mem_access_args args,
-		unsigned int words, bool compressed)
+		unsigned int words, bool compressed, bool checked)
 {
 	RISCV013_INFO(info);
 	unsigned int *write_delay = &info->progbuf_write_ac_delay[words];
@@ -6058,7 +6198,7 @@ write_memory_progbuf_multiword(struct target *target, const struct riscv_mem_acc
 		if (!batch)
 			goto cleanup;
 		const uint32_t n = MIN(groups - first,
-				riscv_batch_available_scans(batch) / words);
+				riscv_batch_available_scans(batch) / (words + checked));
 		for (uint32_t i = 0; i < n; ++i) {
 			for (uint32_t reg = 0; reg < words; ++reg) {
 				const uint32_t value = buf_get_u32(args.write_buffer +
@@ -6066,6 +6206,8 @@ write_memory_progbuf_multiword(struct target *target, const struct riscv_mem_acc
 				riscv_batch_add_dm_write(batch, DM_DATA0 + reg, value, true,
 						reg == words - 1 ? RISCV_DELAY_ABSTRACT_COMMAND : RISCV_DELAY_BASE);
 			}
+			if (checked)
+				riscv_batch_add_dm_read(batch, DM_ABSTRACTCS, RISCV_DELAY_BASE);
 		}
 		dm013_info_t *dm = get_dm(target);
 		if (!dm) {
@@ -6073,10 +6215,11 @@ write_memory_progbuf_multiword(struct target *target, const struct riscv_mem_acc
 			goto cleanup;
 		}
 		dm->abstract_cmd_maybe_busy = true;
-		uint32_t abstractcs;
-		const int batch_result = batch_run_timeout(target, batch);
-		const int idle_result = batch_result == ERROR_OK ?
-				wait_for_idle(target, &abstractcs) : ERROR_FAIL;
+		uint32_t abstractcs = 0;
+		const int batch_result = checked ? progbuf_run_checked_batch(target, batch, 0) :
+				batch_run_timeout(target, batch);
+		const int idle_result = batch_result == ERROR_OK && !checked ?
+				wait_for_idle(target, &abstractcs) : batch_result;
 		riscv_batch_free(batch);
 		if (batch_result != ERROR_OK || idle_result != ERROR_OK)
 			goto cleanup;
@@ -6157,7 +6300,7 @@ write_memory_progbuf_multiword(struct target *target, const struct riscv_mem_acc
 			.count = args.count - groups * words,
 			.increment = 4,
 		};
-		if (!is_mem_access_ok(write_memory_progbuf_inner(target, tail)))
+		if (!is_mem_access_ok(write_memory_progbuf_inner(target, tail, checked)))
 			goto cleanup;
 	}
 	result = ERROR_OK;
@@ -6189,23 +6332,29 @@ write_memory_progbuf(struct target *target, const struct riscv_mem_access_args a
 {
 	assert(riscv_mem_access_is_write(args));
 
+	const int check_each = riscv013_adapter_has_capability(ADAPTER_CAP_RISCV_PROGBUF_CHECK_EACH);
 	unsigned int words;
 	bool compressed;
-	if (progbuf_select_memory_words(target, args, &words, &compressed) != ERROR_OK)
+	if (check_each < 0 ||
+			progbuf_select_memory_words(target, args, check_each, &words, &compressed) != ERROR_OK)
 		return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_MULTIWORD_TEARDOWN_FAILED);
 	if (words > 1) {
 		bool gpr_available;
 		if (progbuf_multiword_write_gpr_available(target, &gpr_available) != ERROR_OK)
 			return mem_access_result(MEM_ACCESS_FAILED_PROGBUF_MULTIWORD_TEARDOWN_FAILED);
-		if (!gpr_available)
-			return mem_access_result(MEM_ACCESS_SKIPPED_PROGBUF_GPR_ABSTRACT_UNSUPPORTED);
+		if (!gpr_available) {
+			if (!check_each)
+				return mem_access_result(MEM_ACCESS_SKIPPED_PROGBUF_GPR_ABSTRACT_UNSUPPORTED);
+			words = 1;
+		}
 	}
 	if (words == 1)
 		LOG_TARGET_DEBUG(target, "Using original single-word Program Buffer write");
 	struct mem_access_result result = words > 1 ?
-			write_memory_progbuf_multiword(target, args, words, compressed) :
-			write_memory_progbuf_inner(target, args);
-	if (words > 1 && !is_mem_access_ok(result))
+			write_memory_progbuf_multiword(target, args, words, compressed, check_each) :
+			write_memory_progbuf_inner(target, args, check_each);
+	if (result.value == MEM_ACCESS_FAILED_PROGBUF_TEARDOWN_FAILED ||
+			(words > 1 && !is_mem_access_ok(result)))
 		return result;
 
 	if (execute_autofence(target) != ERROR_OK)

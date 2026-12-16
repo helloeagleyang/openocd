@@ -2660,8 +2660,13 @@ hpm_probex transport cjtag
 adapter speed 1000
 @end example
 
-@deffn {Config Command} {hpm_probex transport} jtag|cjtag
+@deffn {Config Command} {hpm_probex transport} jtag|cjtag|wch-sdi|wch-rvswd|wch-rvswd-from-sdi
 Select the physical transport. The default is @option{jtag}.
+WCH transports require direct mode and one logical TAP without an expected
+IDCODE. Use @option{wch-rvswd-from-sdi} for a dual-wire target that starts in
+SDI. OpenOCD connects at an 8 MHz SDI reference, switches to short-frame RVSWD
+and applies @command{adapter speed} within the same USB session. On clean
+shutdown, OpenOCD switches the target back to SDI. Use @option{wch-rvswd} to attach to an already switched target.
 @end deffn
 
 @deffn {Config Command} {hpm_probex mode} direct|raw
@@ -2676,10 +2681,10 @@ advertises them, and falls back to the older packed-cycle
 command otherwise. During raw-mode initialization, OpenOCD prints the supported
 JTAG and cJTAG (TCKC) sequence clock settings when the firmware advertises the
 frequency query. Raw mode buffers readback for scans queued together, so
-several scans can share a USB exchange. For SBA v1 memory reads, this adapter
-also advertises queued DMI readback when @command{hpm_probex dmi_batch on}
-is selected and the target DM accepts the required SBA streaming settings. This option
-defaults to @option{off}. The probe does not control physical TRST/SRST pins in
+several scans can share a USB exchange. On four-wire JTAG, OpenOCD automatically
+queues SBA v1 streaming reads when the compact 41-bit scan path is available.
+On cJTAG, it queues these reads when the native sequence queue is active.
+The probe does not control physical TRST/SRST pins in
 either mode.
 @end deffn
 
@@ -2692,14 +2697,39 @@ packed-cycle fallback regardless of this setting. With no argument, display the
 current setting. This command can be used after initialization.
 @end deffn
 
+@deffn {Config Command} {hpm_probex usb_pipeline} [on|off]
+Keep up to two USB sequence requests in flight for independent scans within
+the native raw JTAG or cJTAG queue. Enable this before @command{init} with
+Probe X firmware that supports queued vendor OUT requests. Responses are
+processed in order. Sleep, transport reset and the end of the OpenOCD JTAG
+queue wait for all replies. On four-wire JTAG, this also enables packed raw
+DR41 batches when the probe supports packed cycles and has no dedicated DR41
+command. The default is @option{off}.
+@end deffn
+
 @deffn {Command} {hpm_probex dmi_batch} on|off
-Allow OpenOCD to group SBA v1 reads into each raw JTAG DMI queue. Probe X
-batches up to 41 words for 32-bit incrementing accesses with 41-bit DMI
-scans, and up to 32 words for other eligible accesses.
-The default is @option{off}. The optimized path is used only when
+Override automatic SBA v1 read batching. By default, batching follows the
+availability of compact scans on four-wire JTAG or the native sequence queue
+on cJTAG. Use @option{on} to allow queued reads on other raw paths, or
+@option{off} for single reads.
+For eligible 32-bit incrementing reads, a compact four-wire packet or a packed
+cJTAG waveform carries up to 255 words plus the final DMI NOP when the packet
+fits. Standard sequence batches carry up to 41 words
+plus the NOP for 41-bit DMI. Other eligible reads batch up to 32 words.
+OpenOCD uses streaming only when
 the target DM accepts @code{sbreadonaddr}, @code{sbreadondata}, and (for
 incrementing reads) @code{sbautoincrement}. Unsupported streaming settings
 use individual address-triggered reads.
+@end deffn
+
+@deffn {Config Command} {hpm_probex dr41_batch} on|off
+Before initialization, enable or disable grouping matching Idle-to-Idle 41-bit
+scans into one USB request. The default is @option{on}. Four-wire JTAG uses
+the all-clocks DR41 capability in raw JTAG tunnel version 1.4 or later.
+cJTAG uses the packed TMS/TDI command, preserving requested Idle clocks and
+capturing TDO at each shift. Both paths require the native sequence queue,
+short TAP paths and sufficient packet capacity. Other queues use the regular
+encoder.
 @end deffn
 
 In direct mode, the adapter supports a single directly connected TAP and a

@@ -1513,7 +1513,15 @@ int jtag_init_inner(struct command_context *cmd_ctx)
 			return ERROR_JTAG_INIT_FAILED;
 		}
 		uint32_t id;
-		if (adapter_driver->jtag_ops->read_idcode(&id) != ERROR_OK) {
+		retval = adapter_driver->jtag_ops->read_idcode(&id);
+		if (retval == ERROR_NOT_IMPLEMENTED && adapter_driver->riscv_debug_ops &&
+				adapter_driver->riscv_debug_ops->dmi && !tap->expected_ids_cnt) {
+			/* A direct RISC-V transport can provide DMI without a physical TAP. */
+			tap->has_idcode = false;
+			jtag_notify_event(JTAG_TAP_EVENT_SETUP);
+			return ERROR_OK;
+		}
+		if (retval != ERROR_OK) {
 			LOG_ERROR("Adapter could not discover the target IDCODE");
 			return ERROR_JTAG_INIT_FAILED;
 		}

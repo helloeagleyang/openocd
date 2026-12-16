@@ -486,6 +486,13 @@ static int mem_ap_write(struct adiv5_ap *ap, const uint8_t *buffer, uint32_t siz
 	size_t nbytes = size * count;
 	int retval = ERROR_OK;
 
+	if (addrinc && size == 4 && !(address & 3) && nbytes >= 256 &&
+			!dap->ti_be_32_quirks && !dap->nu_npcx_quirks && dap->ops->write_ram_words) {
+		int native = dap->ops->write_ram_words(ap, address, buffer, nbytes);
+		if (native != ERROR_NOT_IMPLEMENTED)
+			return native;
+	}
+
 	/* TI BE-32 Quirks mode:
 	 * Writes on big-endian TMS570 behave very strangely. Observed behavior:
 	 *   size   write address   bytes written in order

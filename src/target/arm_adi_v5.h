@@ -467,6 +467,11 @@ struct dap_ops {
 	int (*queue_ap_write)(struct adiv5_ap *ap, unsigned int reg,
 			uint32_t data);
 
+	/** Optional native, incrementing MEM-AP write within a configured RAM range.
+	 * ERROR_NOT_IMPLEMENTED permits fallback only before any data was sent. */
+	int (*write_ram_words)(struct adiv5_ap *ap, target_addr_t address,
+			const uint8_t *data, size_t bytes);
+
 	/** AP operation abort. */
 	int (*queue_ap_abort)(struct adiv5_dap *dap, uint8_t *ack);
 
